@@ -1,0 +1,5 @@
+aiogram==3.34.0
+aiosqlite==0.22.1
+anthropic==2.25.0
+pillow==13.0.0
+tzdata==2026.6
