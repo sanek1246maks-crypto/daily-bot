@@ -42,10 +42,11 @@ CREATE TABLE IF NOT EXISTS used_content(
   kind TEXT NOT NULL, text TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(kind, text));
 CREATE TABLE IF NOT EXISTS drawing(
   id INTEGER PRIMARY KEY CHECK(id = 1), created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER UNIQUE NOT NULL);
 CREATE INDEX IF NOT EXISTS diary_day ON diary(day);
 """
 TABLES = ("settings", "flow", "point_a", "goals", "images", "board", "diary", "days",
-          "sent", "usage", "used_content", "drawing")
+          "sent", "usage", "used_content", "drawing", "seen")
 
 
 def iso(dt: datetime) -> str:
@@ -83,7 +84,8 @@ class DB:
 
     # --- общие запросы
     async def all(self, sql: str, *a) -> list[dict]:
-        async with self.c.execute(sql, a) as cur:
+        # Чтение тоже под замком: VACUUM не работает, пока открыт другой запрос.
+        async with self.lock, self.c.execute(sql, a) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     async def one(self, sql: str, *a) -> dict | None:
@@ -142,6 +144,14 @@ class DB:
         assert field in ("mood", "step", "step_status", "recited", "morning")
         await self.run(f"INSERT INTO days(day,{field}) VALUES(?,?) "
                        f"ON CONFLICT(day) DO UPDATE SET {field}=excluded.{field}", day, value)
+
+    # --- обработанные обновления: после обрыва Telegram присылает их ещё раз
+    async def is_seen(self, update_id: int) -> bool:
+        return bool(await self.one("SELECT 1 FROM seen WHERE update_id=?", update_id))
+
+    async def mark_seen(self, update_id: int) -> None:
+        rid, _ = await self.run("INSERT OR IGNORE INTO seen(update_id) VALUES(?)", update_id)
+        await self.run("DELETE FROM seen WHERE id<?", rid - 300)
 
     # --- лимиты
     async def used(self, kind: str, prefix: str) -> int:

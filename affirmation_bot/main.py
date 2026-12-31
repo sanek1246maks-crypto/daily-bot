@@ -21,6 +21,21 @@ from aff.pictures import resume_drawing
 log = logging.getLogger("aff")
 
 
+async def connect(bot: Bot) -> None:
+    """Ждёт связи с Telegram, а не падает: хостинг может подняться раньше сети."""
+    pause = 2
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+            return
+        except TelegramUnauthorizedError:
+            raise
+        except TelegramAPIError as e:
+            log.warning("нет связи с Telegram (%s), повтор через %s с", type(e).__name__, pause)
+            await asyncio.sleep(pause)
+            pause = min(pause * 2, 60)
+
+
 async def introduce(app: App) -> None:
     """Имя, описание и команды бота. Ошибка здесь не мешает работе."""
     bot = app.bot
@@ -55,7 +70,7 @@ async def run(cfg: Config, clock=None, period: float = 20) -> None:
     await app.open()
     try:
         # Очередь не сбрасываем: в ней сообщения, пришедшие, пока бот не работал.
-        await bot.delete_webhook(drop_pending_updates=False)
+        await connect(bot)
         await introduce(app)
         if app.owner:
             await welcome_back(app)

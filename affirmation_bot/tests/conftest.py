@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -28,15 +30,16 @@ class World:
 
     async def start(self):
         self.task = asyncio.create_task(main.run(self.config(), self.f.clock, period=0.02))
+        self.f.bot_task = self.task
         await asyncio.sleep(0.15)
         assert not self.task.done(), self.task
 
     async def stop(self):
         if self.task:
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
-            self.task = None
+            assert not self.task.done()
+            os.kill(os.getpid(), signal.SIGTERM)  # так же бота останавливает хостинг
+            await asyncio.wait_for(self.task, 5)
+            self.task = self.f.bot_task = None
 
     async def restart(self):
         await self.stop()

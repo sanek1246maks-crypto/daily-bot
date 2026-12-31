@@ -9,6 +9,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
+from aiogram.types import BotFullInfo
 from aiohttp import web
 from PIL import Image
 
@@ -66,6 +67,7 @@ class Fake:
         self.img_gate = asyncio.Event()
         self.img_gate.set()
         self.wake = asyncio.Event()
+        self.bot_task = None
 
     def clock(self) -> datetime:
         return self.now
@@ -146,7 +148,9 @@ class Fake:
 
     def handle(self, method: str, p: dict, names: dict):
         if method == "getMe":
-            return {"id": 123456, "is_bot": True, "first_name": "Т", "username": "test_bot"}
+            flags = [n for n, f in BotFullInfo.model_fields.items() if f.is_required() and f.annotation is bool]
+            return {**dict.fromkeys(flags, False), "id": 123456, "is_bot": True, "first_name": "Т",
+                    "username": "test_bot"}
         if method == "getMyName":
             return {"name": "Т"}
         if method == "getFile":
@@ -257,6 +261,9 @@ class Fake:
         """Ждёт, пока бот обработает и подтвердит обновление."""
         end = asyncio.get_running_loop().time() + timeout
         while self.confirmed < uid:
+            if self.bot_task and self.bot_task.done():
+                self.bot_task.result()
+                raise AssertionError("бот остановился")
             if asyncio.get_running_loop().time() > end:
                 raise AssertionError("бот не обработал обновление")
             await asyncio.sleep(0.005)

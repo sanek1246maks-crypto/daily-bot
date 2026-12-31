@@ -67,7 +67,7 @@ class Scheduler:
         if now >= self.beat:
             await app.db.set("alive", iso(now))
             self.beat = now + timedelta(minutes=5)
-        await self.backup()
+        await self.safe_backup(now)
         if await app.db.get("onboarded") != "1":
             return
         today = (await app.local()).date()
@@ -121,6 +121,16 @@ class Scheduler:
 
     async def weekly(self, day: str, late: bool) -> None:
         await send_week(self.app, day)
+
+    async def safe_backup(self, now: datetime) -> None:
+        """Сбой копии (например, кончилось место) не должен мешать утренним сообщениям."""
+        if self.retry.get("backup", now) > now:
+            return
+        try:
+            await self.backup()
+        except Exception as e:
+            self.retry["backup"] = now + timedelta(hours=1)
+            log.error("копия базы не сделана: %s", type(e).__name__, exc_info=e)
 
     async def backup(self) -> None:
         app = self.app

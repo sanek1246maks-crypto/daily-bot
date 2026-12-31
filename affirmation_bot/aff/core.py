@@ -53,7 +53,7 @@ def cut(text: str, n: int) -> str:
 def parse_time(text: str) -> time | None:
     t = text.strip().replace(".", ":").replace("-", ":").replace(" ", ":")
     h, _, m = t.partition(":")
-    if not (h.isdigit() and len(h) <= 2 and (m == "" or (m.isdigit() and len(m) == 2))):
+    if not (t.isascii() and h.isdigit() and len(h) <= 2 and (m == "" or (m.isdigit() and len(m) == 2))):
         return None
     h, m = int(h), int(m or 0)
     return time(h, m) if h < 24 and m < 60 else None

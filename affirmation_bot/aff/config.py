@@ -42,7 +42,7 @@ def _int(env, name: str, default: int) -> int:
     raw = (env.get(name) or "").strip()
     if not raw:
         return default
-    if not raw.isdigit():
+    if not (raw.isascii() and raw.isdigit()):
         raise ConfigError(f"{name}: нужно целое число, без пробелов и знаков")
     return int(raw)
 

@@ -1,9 +1,12 @@
 """Вход для всех сообщений: проверка владельца и разбор, что с чем делать."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import re
 import sqlite3
+import sys
 
 from aiogram import BaseMiddleware, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -88,7 +91,15 @@ class OwnerOnly(BaseMiddleware):
             return None
         if user.id != app.owner or chat.id != app.owner:
             return None
-        return await handler(event, data)
+        if await app.db.is_seen(event.update_id):
+            return None
+        try:
+            return await handler(event, data)
+        finally:
+            # Если бота остановили на полпути, отметки нет, и после запуска он доделает начатое.
+            if not isinstance(sys.exc_info()[1], asyncio.CancelledError):
+                with contextlib.suppress(sqlite3.Error):
+                    await app.db.mark_seen(event.update_id)
 
 
 router = Router()
@@ -229,6 +240,7 @@ async def on_error(event: ErrorEvent, app: App) -> bool:
 
 
 def dispatcher(app: App) -> Dispatcher:
+    router._parent_router = None  # второй запуск в одном процессе (тесты) собирает диспетчер заново
     dp = Dispatcher()
     dp["app"] = app
     dp.update.outer_middleware(OwnerOnly())
