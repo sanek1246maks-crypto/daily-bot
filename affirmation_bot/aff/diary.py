@@ -6,9 +6,10 @@ import secrets
 
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
+from aiohttp import ClientError
 
 from . import content
-from .core import App, Flow, cut, esc, nice_day
+from .core import App, Flow, chunks, cut, esc, nice_day
 from .daily import MOODS, STEPS, week_days, week_text
 from .tone import crisis
 
@@ -35,25 +36,33 @@ async def react(app: App, m: Message) -> None:
 
 
 # --- свободное сообщение
+async def heavy(app: App, m: Message, f: Flow | None) -> bool:
+    """Слова о нежелании жить важнее любого вопроса, на который сейчас отвечает человек."""
+    if not crisis(m.text) or (f and f.name == "find"):
+        return False
+    await app.save_diary(m, text=m.text)
+    if f and f.name in ("diary", "week"):
+        await app.db.end_flow()
+    await app.say(HELP)
+    return True
+
+
 async def free_text(app: App, m: Message) -> None:
     rid, _ = await app.save_diary(m, text=m.text)
-    if crisis(m.text):
-        await app.say(HELP)
-        return
     await app.say("Сохранено в дневник.", [("Сделать целью", f"note:goal:{rid}"), ("Нарисовать", f"note:draw:{rid}")],
                   [("Удалить", f"note:del:{rid}")])
 
 
-async def save_voice(app: App, m: Message) -> int:
+async def save_voice(app: App, m: Message, via: str) -> int:
     v = m.voice or m.audio or m.video_note
-    rid, _ = await app.save_diary(m, "voice", m.caption or "", file_id=v.file_id, duration=v.duration)
+    rid, _ = await app.save_diary(m, "voice", m.caption or "", file_id=v.file_id, duration=v.duration, via=via)
     row = await app.db.one("SELECT path FROM diary WHERE id=?", rid)
     if not row["path"] and (v.file_size or 0) <= 20 * 1024 * 1024:
         ext = "mp4" if m.video_note else ("mp3" if m.audio else "ogg")
         try:  # запись уже в базе; файл нужен для выгрузки и на случай, если Telegram её удалит
             name = app.save_file(f"voice-{secrets.token_hex(8)}.{ext}", await app.download(v.file_id))
             await app.db.run("UPDATE diary SET path=? WHERE id=?", name, rid)
-        except (TelegramAPIError, OSError, TimeoutError) as e:
+        except (TelegramAPIError, ClientError, OSError, TimeoutError) as e:
             log.warning("голосовое не скачано: %s", type(e).__name__)
     return rid
 
@@ -63,14 +72,18 @@ def length(sec: int | None) -> str:
 
 
 async def on_voice(app: App, m: Message, f: Flow | None) -> None:
-    rid = await save_voice(app, m)
+    rid = await save_voice(app, m, f.name if f else "free")
     if f and f.name in ("diary", "week"):
         return await after_entry(app, m, f)
     if f and f.name == "recite":
         from .goals import said_aloud
         return await said_aloud(app, f)
     if f:
-        await app.say("Здесь нужен текст. Голосовое сохранено в дневник.")
+        hint = ("Сюда подходит фото, пришли его." if f.name == "cell" and f.data["cell"] == "me" else
+                "Здесь подойдёт фото или описание словами." if f.name == "cell" else
+                "На вопрос выше ответь кнопкой." if f.name in ("goal_sphere", "tz", "consent", "hello", "first_goal")
+                else "На вопрос выше нужен ответ текстом.")
+        await app.say(f"Голосовое сохранено в дневник. {hint}")
         return
     await app.say(f"Голосовое на {length((m.voice or m.audio or m.video_note).duration)} сохранено в дневник.",
                   [("Послушать", f"note:play:{rid}"), ("Удалить", f"note:del:{rid}")])
@@ -78,11 +91,7 @@ async def on_voice(app: App, m: Message, f: Flow | None) -> None:
 
 # --- вечер и запись через меню
 async def on_entry(app: App, m: Message, f: Flow) -> None:
-    await app.save_diary(m, text=m.text)
-    if crisis(m.text):
-        await app.db.end_flow()
-        await app.say(HELP)
-        return
+    await app.save_diary(m, text=m.text, via=f.name)
     await after_entry(app, m, f)
 
 
@@ -95,9 +104,11 @@ async def after_entry(app: App, m: Message, f: Flow) -> None:
         await react(app, m)
         return
     day = await app.day_of(m.date)
-    if (await app.db.day(day))["mood"]:
+    mood = (await app.db.day(day))["mood"]
+    if mood:  # чувство уже отмечено днём
         await app.db.set_flow(app.now(), "diary", {"day": day, "asked": True}, f.expires)
-        await react(app, m)
+        if not await ask_step_status(app, day, mood):
+            await react(app, m)
         return
     keys = list(MOODS)
     await app.ask("diary", "Сохранено. Какое чувство сегодня главное?",
@@ -117,12 +128,17 @@ async def cb_mood(app: App, cb: CallbackQuery, args: list[str]) -> None:
     if mood in MOODS:
         await app.db.set_day(day, "mood", mood)
     await app.unbutton(cb)
-    d = await app.db.day(day)
-    if d["step"] and not d["step_status"]:
-        await app.say(f"Шаг дня: «{esc(cut(d['step'], 500))}». Как с ним?",
-                      [(STEPS[k], f"step:{day}:{k}:{mood}") for k in STEPS])
-    else:
+    if not await ask_step_status(app, day, mood):
         await close_day(app, mood)
+
+
+async def ask_step_status(app: App, day: str, mood: str) -> bool:
+    d, hour = await app.db.day(day), (await app.local()).hour
+    if not d["step"] or d["step_status"] or 4 <= hour < 18:  # днём спрашивать ещё рано
+        return False
+    await app.say(f"Шаг дня: «{esc(cut(d['step'], 500))}». Как с ним?",
+                  [(STEPS[k], f"step:{day}:{k}:{mood}") for k in STEPS])
+    return True
 
 
 async def cb_step_status(app: App, cb: CallbackQuery, args: list[str]) -> None:
@@ -222,7 +238,7 @@ async def cb_note(app: App, cb: CallbackQuery, args: list[str]) -> None:
         head = f"<b>{nice_day(e['day'])}, {await local_time(app, e['created_at'])}</b>\n\n"
         text = entry_text(e)
         # Telegram принимает до 4096 знаков; длинную запись показываем частями.
-        parts = [text[i:i + 3500] for i in range(0, len(text), 3500)] or [""]
+        parts = chunks(text, 3500)
         rows = ([("Послушать", f"note:play:{rid}")] if e["kind"] == "voice" else [("Изменить", f"note:edit:{rid}")]) + \
             [("Удалить", f"note:del:{rid}")]
         for i, p in enumerate(parts):
@@ -261,7 +277,7 @@ async def cb_note(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await app.say("Удалить запись навсегда?", [("Удалить", f"note:kill:{rid}"), ("Отмена", "drop")])
     elif act == "kill":
         await app.db.run("DELETE FROM diary WHERE id=?", rid)
-        await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
+        await app.db.run("DELETE FROM prompts")
         app.remove_file(e["path"])
         await app.show(cb, "Удалено из бота. Своё сообщение в чате Telegram можно удалить вручную. "
                        "Из ежедневных копий на сервере запись исчезнет через неделю.")
@@ -282,6 +298,8 @@ async def on_edited(app: App, m: Message) -> None:
         await react(app, m)
     if (e and e["goal_id"]) or await app.db.one("SELECT 1 FROM goals WHERE tg_id=?", m.message_id):
         await app.say("Чтобы изменить цель, открой её карточку в разделе «Цели».")
+    elif not e:
+        await app.say("Правка в чате меняет только записи дневника. Ответы точки А правятся в разделе «Обо мне».")
 
 
 # --- поиск
@@ -292,8 +310,10 @@ def norm(s: str) -> str:
 async def on_find(app: App, m: Message, f: Flow) -> None:
     await app.db.end_flow()
     q = norm(" ".join(m.text.split()))
+    if len(q) > 60:  # так не ищут: скорее всего, это уже новая мысль
+        return await free_text(app, m)
     if len(q) < 2:
-        await app.say("Нужно хотя бы две буквы.", [("Искать ещё", "diary:find")])
+        await app.ask("find", "Нужно хотя бы две буквы. Напиши ещё раз.")
         return
     hits = []  # поиск внутри SQLite не понимает кириллицу в разном регистре, поэтому сравниваем здесь
     for e in await app.db.all("SELECT * FROM diary ORDER BY created_at DESC, id DESC"):
@@ -306,16 +326,19 @@ async def on_find(app: App, m: Message, f: Flow) -> None:
     for p in await app.db.all("SELECT * FROM point_a ORDER BY id DESC"):
         for a in json.loads(p["answers"]).values():
             if a and q in norm(" ".join(a.split())):
-                hits.append(("Точка А", a, "me:open"))
+                hits.append(("Точка А", a, f"me:ver:{p['id']}"))
+    for i in await app.db.all("SELECT id, prompt FROM images ORDER BY id DESC"):
+        if q in norm(" ".join(i["prompt"].split())):
+            hits.append(("Картинка", i["prompt"], f"img:show:{i['id']}"))
     if not hits:
-        await app.say("Ничего не нашлось. Попробуй часть слова, например «дом» вместо «домик». "
-                      "В голосовых поиск не ищет.", [("Искать ещё", "diary:find")])
+        await app.ask("find", "Ничего не нашлось. Попробуй часть слова, например «дом» вместо «домик». "
+                      "В голосовых поиск не ищет.")
         return
     shown = hits[:8]
     lines = [f"Нашлось: {len(hits)}" + (f", показаны последние {len(shown)}" if len(hits) > len(shown) else "")]
     for i, (where, text, _) in enumerate(shown, 1):
         flat = " ".join(text.split())
-        at = max(0, norm(flat).find(q) - 60)
+        at = max(0, norm(flat).find(q) - 40)
         lines.append(f"{i}. <b>{where}</b>  {'…' if at else ''}{esc(cut(flat[at:], 200))}")
     lines.append("В голосовых поиск не ищет.")
     btn = [(str(i), d) for i, (_, _, d) in enumerate(shown, 1)]

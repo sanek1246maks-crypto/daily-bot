@@ -29,9 +29,11 @@ class World:
                      **self.env})
 
     async def start(self):
+        polls = self.f.polls
         self.task = asyncio.create_task(main.run(self.config(), self.f.clock, period=0.02))
         self.f.bot_task = self.task
-        await asyncio.sleep(0.15)
+        await self.wait(lambda: self.f.polls > polls or self.task.done())  # до опроса SIGTERM убил бы сам тест
+        await self.beat()
         assert not self.task.done(), self.task
 
     async def stop(self):

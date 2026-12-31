@@ -6,6 +6,7 @@ import json
 import logging
 import secrets
 
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from . import board
@@ -20,51 +21,54 @@ TRIES = 2  # неудачные попытки тоже могут стоить 
 
 # --- рисование
 async def left_today(app: App) -> int:
-    now, day, month = app.now().date().isoformat(), app.cfg.images_per_day, app.cfg.images_per_month
+    now, day, month = await app.today(), app.cfg.images_per_day, app.cfg.images_per_month
     return max(0, min(day - await app.db.used("image", now), month - await app.db.used("image", now[:7]),
                       day * TRIES - await app.db.used("image_try", now),
                       month * TRIES - await app.db.used("image_try", now[:7])))
 
 
-async def start_draw(app: App, prompt: str, sphere: str | None = None, goal_id: int | None = None) -> None:
+async def start_draw(app: App, prompt: str, sphere: str | None = None, goal_id: int | None = None) -> bool:
+    """Начинает рисовать. False, если не вышло: причина уже объяснена."""
     prompt = " ".join(prompt.split())
     if not app.img.ready:
         await app.say("Рисование пока не подключено: на сервере нет ключа сервиса картинок. "
-                      "Можно прислать своё фото, и оно встанет на карту.")
-        return
+                      "Можно прислать своё фото и поставить его на карту.")
+        return False
     if len(prompt) > MAX_PROMPT:
         await app.ask("draw_text", f"Для картинки нужно до {MAX_PROMPT} знаков. Опиши одной-двумя фразами, "
                       "что должно быть видно.", data={"sphere": sphere, "goal_id": goal_id})
-        return
+        return False
     if not await left_today(app):
-        m = app.now().date().isoformat()[:7]
+        m = (await app.today())[:7]
         month = (await app.db.used("image", m) >= app.cfg.images_per_month
                  or await app.db.used("image_try", m) >= app.cfg.images_per_month * TRIES)
         await app.say("Лимит картинок на {} исчерпан, это защита от лишних трат. {}".format(
             "этот месяц" if month else "сегодня",
             "Лимит меняется в настройках сервера." if month else "Завтра можно рисовать снова."))
-        return
+        return False
     job = json.dumps({"prompt": prompt, "sphere": sphere, "goal_id": goal_id}, ensure_ascii=False)
     # Одна строка в таблице: второе нажатие не запустит вторую платную картинку.
     _, took = await app.db.run("INSERT OR IGNORE INTO drawing VALUES(1,?,?)", iso(app.now()), job)
     if not took:
         await app.say("Одна картинка уже рисуется. Дождись её, пожалуйста.")
-        return
+        return False
     try:
         await app.say("Рисую. Обычно это занимает до минуты.")
     except BaseException:
         await app.db.run("DELETE FROM drawing")
         raise
     app.spawn(_draw(app, prompt, sphere, goal_id))
+    return True
 
 
 async def _draw(app: App, prompt: str, sphere: str | None, goal_id: int | None) -> None:
+    pid = await save_prompt(app, prompt, sphere, goal_id)
     fail, sorry = None, ("Картинка не получилась: сервис не отвечает. Описание сохранено.",
-                         [("Попробовать ещё раз", "retry:same"), ("Изменить описание", "retry:edit")])
+                         [("Попробовать ещё раз", f"retry:{pid}:same"), ("Изменить описание", f"retry:{pid}:edit")])
     try:
-        await app.db.count("image_try", app.now().date().isoformat())
+        await app.db.count("image_try", await app.today())
         raw = await app.img.draw(prompt)
-        await app.db.count("image", app.now().date().isoformat())  # картинка уже оплачена
+        await app.db.count("image", await app.today())  # картинка уже оплачена
         data = await asyncio.to_thread(board.normalize, raw)
         name = app.save_file(f"ai-{secrets.token_hex(8)}.jpg", data)
         iid, _ = await app.db.run(
@@ -74,45 +78,61 @@ async def _draw(app: App, prompt: str, sphere: str | None, goal_id: int | None) 
             await app.db.run("UPDATE goals SET image_id=? WHERE id=?", iid, goal_id)
     except ImageBlocked:
         fail = ("Сервис не берётся рисовать такое описание. Попробуй сказать иначе.",
-                [("Изменить описание", "retry:edit")])
+                [("Изменить описание", f"retry:{pid}:edit")])
     except ImageAccess:
         fail = ("Картинки сейчас недоступны: проблема с ключом или балансом сервиса. Описание сохранено, "
-                "остальное работает.", [("Попробовать ещё раз", "retry:same")])
+                "остальное работает.", [("Попробовать ещё раз", f"retry:{pid}:same")])
     except (ImageError, board.BadImage):
         fail = sorry
     except Exception as e:  # например, кончилось место на диске: рисование не должно остаться занятым
         log.error("картинка: %s", type(e).__name__, exc_info=e)
         fail = ("Картинка не сохранилась: ошибка на сервере. Описание сохранено.", sorry[1])
     if fail:
-        await app.db.set("last_prompt", json.dumps(
-            {"prompt": prompt, "sphere": sphere, "goal_id": goal_id}, ensure_ascii=False))
         await app.db.run("DELETE FROM drawing")
         await app.say(fail[0], fail[1])
         return
     await app.db.run("DELETE FROM drawing")
-    await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
-    await app.photo(data, f"Готово. Осталось картинок на сегодня: {await left_today(app)}",
-                    [("На карту", f"img:put:{iid}"), ("Ещё вариант", f"img:again:{iid}")],
-                    [("Изменить описание", f"img:edit:{iid}"), ("Удалить", f"img:del:{iid}")])
+    await app.db.run("DELETE FROM prompts WHERE data=(SELECT data FROM prompts WHERE id=?)", pid)  # и прежние попытки
+    rows = ([("На карту", f"img:put:{iid}"), ("Ещё вариант", f"img:again:{iid}")],
+            [("Изменить описание", f"img:edit:{iid}"), ("Удалить", f"img:del:{iid}")])
+    left = await left_today(app)
+    for pause in (0.5, 3, 10, None):  # картинка уже оплачена: пробуем доставить несколько раз
+        try:
+            await app.photo(data, f"Готово. Осталось картинок на сегодня: {left}", *rows)
+            return
+        except TelegramAPIError as e:
+            log.warning("картинка не отправлена: %s", type(e).__name__)
+            if pause is None or isinstance(e, TelegramBadRequest):
+                break
+            await asyncio.sleep(pause)
+    await app.say("Картинка готова, но Telegram её не принял. Она лежит во «Всех картинках» в разделе "
+                  "«Карта желаний».", *rows)
+
+
+async def save_prompt(app: App, prompt: str, sphere: str | None, goal_id: int | None) -> int:
+    pid, _ = await app.db.run("INSERT INTO prompts(data) VALUES(?)", json.dumps(
+        {"prompt": prompt, "sphere": sphere, "goal_id": goal_id}, ensure_ascii=False))
+    await app.db.run("DELETE FROM prompts WHERE id<?", pid - 30)
+    return pid
 
 
 async def resume_drawing(app: App) -> None:
     """После перезапуска: сообщаем о прерванной картинке, сами второй раз не платим."""
     job = await app.db.one("SELECT data FROM drawing")
     if job:
-        await app.db.set("last_prompt", job["data"])
+        pid = await save_prompt(app, **json.loads(job["data"]))
         await app.db.run("DELETE FROM drawing")
-        await app.say("Бот перезапускался, картинка не дорисована.", [("Попробовать ещё раз", "retry:same")])
+        await app.say("Бот перезапускался, картинка не дорисована.", [("Попробовать ещё раз", f"retry:{pid}:same")])
 
 
 async def cb_retry(app: App, cb: CallbackQuery, args: list[str]) -> None:
-    raw = await app.db.get("last_prompt")
-    await app.unbutton(cb)
-    if not raw:
+    row = await app.db.one("SELECT data FROM prompts WHERE id=?", int(args[0]))
+    if not row:
         return await app.stale()
-    p = json.loads(raw)
-    if args[0] == "same":
-        await start_draw(app, p["prompt"], p["sphere"], p["goal_id"])
+    p = json.loads(row["data"])
+    if args[1] == "same":
+        if await start_draw(app, p["prompt"], p["sphere"], p["goal_id"]):
+            await app.unbutton(cb)
     else:
         await ask_prompt(app, p["prompt"], p["sphere"], p["goal_id"])
 
@@ -131,7 +151,8 @@ async def on_draw_text(app: App, m: Message, f: Flow) -> None:
 
 # --- свои фото
 async def save_photo(app: App, m: Message, sphere: str | None = None) -> int | None:
-    old = await app.db.one("SELECT id FROM images WHERE tg_id=?", m.message_id)
+    old = await app.db.one("SELECT id FROM images WHERE tg_id=? AND created_at=? AND prompt=?",
+                           m.message_id, iso(m.date), m.caption or "")
     if old:
         return old["id"]
     src = m.photo[-1] if m.photo else m.document
@@ -144,6 +165,7 @@ async def save_photo(app: App, m: Message, sphere: str | None = None) -> int | N
         await app.say("Не получилось открыть это как фото. Подойдёт картинка JPG или PNG, до 50 мегапикселей.")
         return None
     name = app.save_file(f"my-{secrets.token_hex(8)}.jpg", data)
+    await app.db.run("UPDATE images SET tg_id=NULL WHERE tg_id=?", m.message_id)
     iid, _ = await app.db.run(
         "INSERT INTO images(created_at,tg_id,source,prompt,path,sphere) VALUES(?,?,?,?,?,?)",
         iso(m.date), m.message_id, "photo", m.caption or "", name, sphere)
@@ -159,7 +181,11 @@ async def on_photo(app: App, m: Message, f: Flow | None) -> None:
         await app.db.end_flow()
         await put(app, iid, cell)
     else:
-        await app.say("Фото сохранено.", [("На карту", f"img:put:{iid}"), ("Удалить", f"img:del:{iid}")])
+        note = "Фото сохранено."
+        if m.caption and f and f.name in ("diary", "week"):  # вечером подпись это тоже запись о дне
+            await app.save_diary(m, text=m.caption, via=f.name)
+            note = "Фото сохранено, а подпись есть и в дневнике."
+        await app.say(note, [("На карту", f"img:put:{iid}"), ("Удалить", f"img:del:{iid}")])
 
 
 # --- карта
@@ -186,7 +212,7 @@ async def cb_cell(app: App, cb: CallbackQuery, args: list[str]) -> None:
     row = await app.db.one("SELECT i.* FROM board b JOIN images i ON i.id=b.image_id WHERE b.cell=?", cell)
     if row and (app.media / row["path"]).exists():
         await app.photo(app.media / row["path"], board.NAMES[cell],
-                        [("Заменить", f"fill:{cell}"), ("Убрать с карты", f"clear:{cell}")])
+                        [("Заменить", f"fill:{cell}"), ("Убрать с карты", f"clear:{cell}:{row['id']}")])
     else:
         await ask_cell(app, cell)
 
@@ -194,7 +220,8 @@ async def cb_cell(app: App, cb: CallbackQuery, args: list[str]) -> None:
 async def ask_cell(app: App, cell: str) -> None:
     text = ("Пришли своё фото, оно встанет в центр карты. В сервис картинок оно не отправляется."
             if cell == "me" else
-            f"{board.NAMES[cell]}. Опиши, что нарисовать, или пришли своё фото.")
+            f"{board.NAMES[cell]}. Опиши, что нарисовать, или пришли своё фото." if app.img.ready else
+            f"{board.NAMES[cell]}. Рисование пока не подключено, поэтому пришли своё фото, и оно встанет на карту.")
     await app.ask("cell", text, data={"cell": cell})
 
 
@@ -202,6 +229,8 @@ async def on_cell(app: App, m: Message, f: Flow) -> None:
     if f.data["cell"] == "me":
         await app.say("В центр карты подходит только фото. Пришли его или нажми «Отмена».")
         return
+    if not app.img.ready:
+        return await ask_cell(app, f.data["cell"])
     await app.db.end_flow()
     await start_draw(app, m.text, f.data["cell"])
 
@@ -211,8 +240,10 @@ async def cb_fill(app: App, cb: CallbackQuery, args: list[str]) -> None:
 
 
 async def cb_clear(app: App, cb: CallbackQuery, args: list[str]) -> None:
-    await app.db.run("DELETE FROM board WHERE cell=?", args[0])
+    _, n = await app.db.run("DELETE FROM board WHERE cell=? AND image_id=?", args[0], int(args[1]))
     await app.unbutton(cb)
+    if not n:  # кнопка осталась под прежней картинкой, в клетке уже другая
+        return await app.stale()
     await screen(app, "Убрано с карты. Картинка осталась во «Всех картинках».")
 
 
@@ -230,8 +261,10 @@ async def cb_img(app: App, cb: CallbackQuery, args: list[str]) -> None:
         return await app.stale()
     iid = row["id"]
     if act == "put":
-        if row["sphere"]:
-            return await place(app, cb, iid, row["sphere"])
+        goal = row["goal_id"] and await app.db.one("SELECT sphere FROM goals WHERE id=?", row["goal_id"])
+        sphere = goal["sphere"] if goal else row["sphere"]
+        if sphere:
+            return await place(app, cb, iid, sphere)
         cells = [c for c in board.CELLS if c != "me" or row["source"] == "photo"]
         btn = [(board.NAMES[c], f"img:cell:{iid}:{c}") for c in cells]
         await app.say("В какую клетку поставить?", *[btn[i:i + 3] for i in range(0, len(btn), 3)])
@@ -240,6 +273,13 @@ async def cb_img(app: App, cb: CallbackQuery, args: list[str]) -> None:
     elif act == "force" and args[2] in board.CELLS:
         await app.unbutton(cb)
         await put(app, iid, args[2])
+    elif act == "show":
+        path = app.media / row["path"]
+        if path.exists():
+            await app.photo(path, esc(cut(row["prompt"], 500)),
+                            [("На карту", f"img:put:{iid}"), ("Удалить", f"img:del:{iid}")])
+        else:
+            await app.say("Файл не найден на сервере.")
     elif act == "again":
         await start_draw(app, row["prompt"], row["sphere"], row["goal_id"])
     elif act == "edit":
@@ -248,9 +288,11 @@ async def cb_img(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await app.say("Удалить картинку навсегда?", [("Удалить", f"img:kill:{iid}"), ("Отмена", "drop")])
     elif act == "kill":
         await app.db.run("DELETE FROM board WHERE image_id=?", iid)
-        await app.db.run("UPDATE goals SET image_id=NULL WHERE image_id=?", iid)
         await app.db.run("DELETE FROM images WHERE id=?", iid)
-        await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
+        # У цели остаётся предыдущий вариант картинки, если он есть.
+        await app.db.run("UPDATE goals SET image_id=(SELECT MAX(id) FROM images i WHERE i.goal_id=goals.id) "
+                         "WHERE image_id=?", iid)
+        await app.db.run("DELETE FROM prompts")
         app.remove_file(row["path"])
         await app.show(cb, "Картинка удалена из бота. Из чата Telegram её можно удалить вручную.")
 

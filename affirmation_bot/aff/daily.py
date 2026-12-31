@@ -34,11 +34,11 @@ async def due_at(app: App, kind: str, day: date) -> datetime | None:
     return datetime.combine(day, t, await app.tz()).astimezone(timezone.utc)
 
 
-async def skip_passed(app: App) -> None:
+async def skip_passed(app: App, kinds=tuple(DEFAULTS)) -> None:
     """После знакомства или смены времени: то, что сегодня уже прошло, не досылаем."""
     now = app.now()
     today = (await app.local()).date()
-    for kind in DEFAULTS:
+    for kind in kinds:
         for day in (today - timedelta(days=1), today):
             due = await due_at(app, kind, day)
             if due and due <= now:
@@ -86,7 +86,7 @@ class Scheduler:
         if await app.db.one("SELECT 1 FROM sent WHERE kind=? AND day=?", kind, day):
             return
         if kind == "morning":
-            await app.morning_set(day)  # заранее, чтобы в 9:00 не ждать модель
+            await app.morning_set(day, patient=True)  # заранее, чтобы в 9:00 не ждать модель
             if late < timedelta(0):
                 return
         flow = await app.flow()
@@ -111,7 +111,8 @@ class Scheduler:
     async def already_wrote(self, day: str) -> bool:
         tz = await self.app.tz()
         six = datetime.combine(date.fromisoformat(day), parse_time("18:00"), tz)
-        return bool(await self.app.db.one("SELECT 1 FROM diary WHERE day=? AND created_at>=?", day, iso(six)))
+        return bool(await self.app.db.one(
+            "SELECT 1 FROM diary WHERE day=? AND via='diary' AND created_at>=?", day, iso(six)))
 
     async def morning(self, day: str, late: bool) -> None:
         await self.app.send_morning(day, late)

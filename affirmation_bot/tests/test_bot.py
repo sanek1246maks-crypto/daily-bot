@@ -168,7 +168,6 @@ async def test_settings_time_and_off(w):
     await u.press("Утро: 9:00")
     await u.press("Своё время")
     assert "Подойдёт время" in texts(await u.text("23:00"))
-    await u.press("Попробовать ещё раз")
     await u.text("7:30")
     assert "Утро: 7:30" in str(w.u.since(0)[-1])
     w.f.now = at(2026, 12, 29, 5, 30)
@@ -287,10 +286,13 @@ async def test_five_entries_keep_order_and_night_belongs_to_yesterday(w):
 async def test_evening_skipped_if_already_written(w):
     await w.setup()
     w.f.now = at(2026, 12, 28, 17, 0)
+    await w.u.text("Дневник")
+    await w.u.press("Записать")
     await w.u.text("уже пишу про день")
     w.f.now = at(2026, 12, 28, 19, 0)
-    await w.wait(lambda: w.sql("SELECT status FROM sent WHERE kind='evening'"))
-    assert w.sql("SELECT status FROM sent WHERE kind='evening'") == [("skipped",)]
+    q = "SELECT status FROM sent WHERE kind='evening' AND day='2026-12-28'"
+    await w.wait(lambda: w.sql(q))
+    assert w.sql(q) == [("skipped",)]
 
 
 async def test_free_text_buttons_edit_and_long(w):
@@ -699,7 +701,7 @@ async def test_every_screen_and_old_buttons(w):
     for item in ("Настрой на день", "Цели", "Карта желаний", "Дневник", "Обо мне", "Настройки"):
         assert await u.text(item)
     for data in ("goal:open:999", "note:open:999", "img:put:999", "f:1:ok", "мусор", "goal", "cell:zzz",
-                 "set:morning:99-99", "week:x:0", "note:open:abc", "retry:same", "mood:1", "gal:x"):
+                 "set:morning:99-99", "week:x:0", "note:open:abc", "retry:9:same", "clear:home", "me:ver:9", "mood:1", "gal:x"):
         out = await u.raw(u.f.messages[max(u.f.messages)], data)
         assert out, data
         assert "пошло не так" not in texts(out), data
@@ -769,7 +771,7 @@ async def test_disk_error_does_not_block_drawing(w):
     (w.data / "media").mkdir()
     await w.u.press("Попробовать ещё раз")
     await w.u.until("Готово. Осталось")
-    assert not w.sql("SELECT * FROM settings WHERE key='last_prompt'")
+    assert not w.sql("SELECT * FROM prompts")
 
 
 async def test_huge_photo_is_refused_without_decoding(w):
@@ -786,7 +788,11 @@ async def test_ai_retry_is_counted(w):
     await w.setup()
     w.f.ai_answer = lambda b: (529, {"type": "error", "error": {"type": "overloaded_error", "message": "x"}})
     await w.u.text("Цель: дом")
-    assert len(w.f.ai_requests) == 2 == w.sql("SELECT n FROM usage WHERE kind='text'")[0][0]
+    assert len(w.f.ai_requests) == 1  # человек ждёт: без повторов
+    w.f.now = at(2026, 12, 29, 6, 50)  # утро готовится заранее: можно повторить
+    await w.wait(lambda: w.sql("SELECT 1 FROM days WHERE morning IS NOT NULL"))
+    assert len(w.f.ai_requests) == 3
+    assert w.sql("SELECT n FROM usage WHERE kind='text' ORDER BY day") == [(1,), (2,)]
 
 
 async def test_old_point_a_can_be_deleted(w):
@@ -796,6 +802,6 @@ async def test_old_point_a_can_be_deleted(w):
     await u.press("Записать точку А заново")
     await u.text("новое начало")
     await u.press("Закончить")
-    await u.press("Удалить прежние версии")
+    await u.press("Удалить прежние")
     await u.press("Удалить")
     assert [json.loads(r[0]) for r in w.sql("SELECT answers FROM point_a")] == [{"life": "новое начало"}]

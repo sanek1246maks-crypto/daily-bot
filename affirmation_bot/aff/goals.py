@@ -5,7 +5,7 @@ from aiogram.types import CallbackQuery, Message
 
 from . import board
 from .ai import AIError
-from .core import MAX_ACTIVE, App, Flow, cut, esc
+from .core import MAX_ACTIVE, App, Flow, cut, esc, size
 from .db import iso
 
 SPHERES = [c for c in board.CELLS if c != "me"]
@@ -42,11 +42,11 @@ async def card(app: App, gid: int, cb: CallbackQuery | None = None) -> None:
     g = await get_goal(app, gid)
     if not g:
         return await app.stale()
-    lines = [f"<b>{esc(g['text'])}</b>"]
+    lines = [f"<b>{esc(cut(g['text'], 1200))}</b>"]
     if g["phrase"] != g["text"]:
-        lines.append(f"Вслух: «{esc(g['phrase'])}»")
+        lines.append(f"Вслух: «{esc(cut(g['phrase'], 1200))}»")
     if g["plan"]:
-        lines.append(f"Если что-то помешает: {esc(g['plan'])}")
+        lines.append(f"Если что-то помешает: {esc(cut(g['plan'], 1200))}")
     if g["sphere"]:
         lines.append(f"Сфера: {board.NAMES[g['sphere']]}")
     rows = [[("Изменить", f"goal:edit:{gid}"), ("Нарисовать", f"goal:draw:{gid}")]]
@@ -70,9 +70,9 @@ async def create(app: App, text: str, tg_id: int | None, diary_id: int | None = 
     """Цель сохраняется сразу, фраза и сфера уточняются потом: ничего не теряется на полпути."""
     text = text.strip()
     if len(text) > MAX_TEXT:
-        await app.say(f"Это длинновато для цели, до {MAX_TEXT} знаков. Напиши короче, самую суть.")
+        await app.ask("goal_text", f"Это длинновато для цели, до {MAX_TEXT} знаков. Напиши короче, самую суть.")
         return
-    old = tg_id and await app.db.one("SELECT id FROM goals WHERE tg_id=?", tg_id)
+    old = tg_id and await app.db.one("SELECT id FROM goals WHERE tg_id=? AND text=?", tg_id, text)
     if old:
         gid = old["id"]
     else:
@@ -236,7 +236,7 @@ async def cb_goal(app: App, cb: CallbackQuery, args: list[str]) -> None:
     elif act == "kill":
         await app.db.run("DELETE FROM goals WHERE id=?", gid)
         await app.db.run("UPDATE diary SET goal_id=NULL WHERE goal_id=?", gid)
-        await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
+        await app.db.run("DELETE FROM prompts")
         await app.show(cb, "Цель удалена. Из ежедневных копий на сервере она исчезнет через неделю.", [("К целям", "goal:list:active")])
 
 
@@ -265,9 +265,13 @@ async def recite_step(app: App, ids: list[int], i: int, said: int) -> None:
     data = {"ids": ids, "i": i, "said": said}
     rows = ([("Сказано вслух", ":said")], [("Пропустить", ":next"), ("Закончить", ":stop")])
     img = g["image_id"] and await app.db.one("SELECT path FROM images WHERE id=?", g["image_id"])
-    if img and (app.media / img["path"]).exists() and len(text) < 1000:
+    if img and (app.media / img["path"]).exists() and size(text) < 1000:
         fid = await app.db.set_flow(app.now(), "recite", data)
-        await app.photo(app.media / img["path"], text, *[[(t, f"f:{fid}{d}") for t, d in r] for r in rows])
+        try:
+            await app.photo(app.media / img["path"], text, *[[(t, f"f:{fid}{d}") for t, d in r] for r in rows])
+        except BaseException:
+            await app.db.run("DELETE FROM flow WHERE id=?", fid)
+            raise
     else:
         await app.ask("recite", text, *rows, data=data, cancel=False)
 

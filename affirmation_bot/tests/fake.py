@@ -68,6 +68,7 @@ class Fake:
         self.img_gate.set()
         self.wake = asyncio.Event()
         self.bot_task = None
+        self.polls = 0
 
     def clock(self) -> datetime:
         return self.now
@@ -105,6 +106,7 @@ class Fake:
             if isinstance(p.get(k), str):
                 p[k] = json.loads(p[k])
         if method == "getUpdates":
+            self.polls += 1
             return await self.get_updates(p)
         if self.fail.get(method):
             code, text = self.fail[method].pop(0)

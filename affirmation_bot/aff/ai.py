@@ -42,7 +42,7 @@ class TextAI:
     def __init__(self, cfg: Config):
         self.model = cfg.text_model
         self.client = anthropic.AsyncAnthropic(
-            api_key=cfg.anthropic_key, base_url=cfg.anthropic_api, timeout=40, max_retries=0,
+            api_key=cfg.anthropic_key, base_url=cfg.anthropic_api, timeout=25, max_retries=0,
         ) if cfg.anthropic_key else None
 
     @property

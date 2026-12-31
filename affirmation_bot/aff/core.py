@@ -46,9 +46,26 @@ def nice_day(day: str | date) -> str:
     return f"{d.day} {MONTHS[d.month - 1]}"
 
 
+def size(text: str) -> int:
+    """Длина так, как её считает Telegram: эмодзи занимает две единицы."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def chunks(text: str, n: int) -> list[str]:
+    out, part, used = [], [], 0
+    for ch in text:
+        w = 2 if ord(ch) > 0xFFFF else 1
+        if used + w > n:
+            out.append("".join(part))
+            part, used = [], 0
+        part.append(ch)
+        used += w
+    return out + ["".join(part)]
+
+
 def cut(text: str, n: int) -> str:
     text = " ".join(text.split())
-    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+    return text if size(text) <= n else chunks(text, n - 1)[0].rstrip() + "…"
 
 
 def parse_time(text: str) -> time | None:
@@ -118,6 +135,10 @@ class App:
     async def local(self, at: datetime | None = None) -> datetime:
         return (at or self.now()).astimezone(await self.tz())
 
+    async def today(self) -> str:
+        """Календарная дата владельца: по ней считаются лимиты."""
+        return (await self.local()).date().isoformat()
+
     async def day_of(self, at: datetime | None = None) -> str:
         # Сдвиг по настенным часам, чтобы перевод времени не менял границу дня.
         wall = (await self.local(at)).replace(tzinfo=None)
@@ -139,7 +160,11 @@ class App:
         rows = [[(t, f"f:{fid}{d}" if d.startswith(":") else d) for t, d in row] for row in rows if row]
         if cancel:
             rows.append([("Отмена", f"f:{fid}:cancel")])
-        return await self.say(text, *rows)
+        try:
+            return await self.say(text, *rows)
+        except BaseException:
+            await self.db.run("DELETE FROM flow WHERE id=?", fid)  # вопрос не дошёл, ответа на него не будет
+            raise
 
     # --- отправка
     async def say(self, text: str, *rows, menu: bool = False) -> Message:
@@ -182,6 +207,9 @@ class App:
                 pass
 
     async def stale(self) -> None:
+        if await self.db.get("onboarded") != "1":  # меню ещё не работает: повторяем вопрос знакомства
+            from .profile import start
+            return await start(self)
         await self.say("Эта кнопка устарела. Вот меню.", menu=True)
 
     # --- файлы
@@ -212,12 +240,15 @@ class App:
     async def ai_allowed(self) -> bool:
         if not self.ai.ready or await self.db.get("ai_texts", "0") != "1":
             return False
-        return await self.db.used("text", self.now().date().isoformat()) < self.cfg.texts_per_day
+        return await self.db.used("text", await self.today()) < self.cfg.texts_per_day
 
-    async def ai_call(self, call):
-        """Запрос к текстовой модели: одна повторная попытка, и каждая считается в дневной лимит."""
-        for last in (False, True):
-            await self.db.count("text", self.now().date().isoformat())
+    async def ai_call(self, call, patient: bool = False):
+        """Запрос к текстовой модели. Каждая попытка считается в дневной лимит.
+
+        patient: можно подождать и повторить, человек сейчас не ждёт ответа.
+        """
+        for last in ((False, True) if patient else (True,)):
+            await self.db.count("text", await self.today())
             try:
                 return await call()
             except AIError as e:
@@ -225,7 +256,7 @@ class App:
                     raise
                 await asyncio.sleep(1)
 
-    async def morning_set(self, day: str) -> dict:
+    async def morning_set(self, day: str, patient: bool = False) -> dict:
         async with self.morning_lock:
             saved = (await self.db.day(day))["morning"]
             if saved:
@@ -239,7 +270,7 @@ class App:
                 try:
                     phrases = await self.ai_call(lambda: self.ai.affirmations(
                         [g["text"] for g in goals],
-                        [a for a in json.loads(pa["answers"]).values() if a] if pa else [], recent))
+                        [a for a in json.loads(pa["answers"]).values() if a] if pa else [], recent), patient)
                     for p in phrases:
                         await content.mark(self.db, "ai", p, day)
                 except AIError:
@@ -266,7 +297,7 @@ class App:
         rows = [[("Проговорить цели", "recite")]] if active["n"] else [[("Записать цель", "goal:new")]]
         # Каждый день показываем одну клетку карты по кругу.
         cells = {c: p for c, p in (await self.board_paths()).items() if c != "me"}
-        if cells and len(text) < 1000:
+        if cells and size(text) < 1000:
             order = [c for c in board.CELLS if c in cells]
             cell = order[date.fromisoformat(day).toordinal() % len(order)]
             try:
@@ -279,11 +310,14 @@ class App:
     # --- планировщик пользуется этим же
     async def save_diary(self, m: Message, kind: str = "text", text: str = "", **extra) -> tuple[int, str]:
         day = await self.day_of(m.date)
-        old = await self.db.one("SELECT id, day FROM diary WHERE tg_id=?", m.message_id)
+        old = await self.db.one("SELECT id, day FROM diary WHERE tg_id=? AND kind=? AND text=? AND created_at=?",
+                                m.message_id, kind, text, iso(m.date))
         if old:  # Telegram прислал то же сообщение ещё раз после перезапуска
             return old["id"], old["day"]
+        # У нового бота номера сообщений начинаются заново: старая запись остаётся, но теряет свой номер.
+        await self.db.run("UPDATE diary SET tg_id=NULL WHERE tg_id=?", m.message_id)
         rid, _ = await self.db.run(
-            "INSERT INTO diary(tg_id,day,created_at,kind,text,file_id,path,duration) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO diary(tg_id,day,created_at,kind,text,file_id,duration,via) VALUES(?,?,?,?,?,?,?,?)",
             m.message_id, day, iso(m.date), kind, text,
-            extra.get("file_id"), extra.get("path"), extra.get("duration"))
+            extra.get("file_id"), extra.get("duration"), extra.get("via", "free"))
         return rid, day

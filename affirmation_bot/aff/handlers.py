@@ -37,8 +37,8 @@ HELP = """<b>Что умеет бот</b>
 
 # «Создай изображение ...», «нарисуй ...»: прямая просьба, подтверждать её не нужно.
 DRAW = re.compile(
-    r"^\s*(?:пожалуйста,?\s+)?(?:(?:нарисуй|нарисовать|намалюй)(?:\s+мне)?(?:\s+(?:картинку|изображение|картину|зображення))?|"
-    r"(?:создай|сделай|сгенерируй|сгенерировать|создать|генерируй|створи|згенеруй|зроби)(?:\s+мне|\s+мені)?\s+"
+    r"^\s*(?:пожалуйста,?\s+)?(?:(?:нарисуй|намалюй)(?:\s+мне)?(?:\s+(?:картинку|изображение|картину|зображення))?|"
+    r"(?:создай|сделай|сгенерируй|генерируй|створи|згенеруй|зроби)(?:\s+мне|\s+мені)?\s+"
     r"(?:картинку|изображение|картину|фото|зображення))(?![а-яёіїєґ])[\s:,.\-—]*(.*)$", re.I | re.S)
 GOAL = re.compile(r"^\s*(?:моя\s+)?(?:цель|ціль)\s*:\s*(.+)$", re.I | re.S)
 
@@ -126,10 +126,10 @@ async def cmd_help(m: Message, app: App) -> None:
 
 
 async def cancel(app: App) -> None:
+    await app.db.end_flow()
     if await app.db.get("onboarded") != "1":
         await app.say("Продолжить знакомство можно в любой момент: /start")
         return
-    await app.db.end_flow()
     await app.say("Хорошо, отменено.", menu=True)
 
 
@@ -153,26 +153,29 @@ async def menu(app: App, item: str) -> None:
 @router.message(F.text)
 async def on_text(m: Message, app: App) -> None:
     ready = await app.db.get("onboarded") == "1"
-    if m.text in MENU and ready:
-        return await menu(app, m.text)
+    if m.text in MENU:
+        return await (menu(app, m.text) if ready else profile.start(app))
     flow = await app.db.flow(m.date)
-    if flow and flow.name in TEXT_FLOWS and not (m.text.startswith("/") and len(m.text) < 30):
+    if await diary.heavy(app, m, flow):
+        return
+    draw, goal, show_board = DRAW.match(m.text), GOAL.match(m.text), BOARD.match(m.text)
+    # Во время дневника прямые просьбы работают как обычно: он открыт до 4:00 утра.
+    direct = ready and (draw or goal or show_board) and flow and flow.name in ("diary", "week")
+    if flow and not direct and flow.name in TEXT_FLOWS and not (m.text.startswith("/") and len(m.text) < 30):
         return await TEXT_FLOWS[flow.name](app, m, flow)
     if m.text.startswith("/") and " " not in m.text and len(m.text) < 30:
         return await cmd_help(m, app)
-    if BOARD.match(m.text):
+    if (draw or goal or show_board) and not direct:
         await app.db.end_flow()
+    if show_board:
         return await pictures.screen(app)
-    draw, goal = DRAW.match(m.text), GOAL.match(m.text)
     if draw:
-        await app.db.end_flow()
         text = draw.group(1).strip()
         return await (pictures.start_draw(app, text) if text else pictures.ask_prompt(app))
     if goal:
-        await app.db.end_flow()
         return await goals.create(app, goal.group(1), m.message_id)
     if flow and flow.name in BUTTON_FLOWS:  # на экране вопрос с кнопками, но написан текст
-        await app.save_diary(m, text=m.text)
+        await app.save_diary(m, text=m.text, via=flow.name)
         await app.say("Сохранено в дневник. А на вопрос выше ответь кнопкой, когда захочешь.")
         return
     await diary.free_text(app, m)
@@ -234,7 +237,14 @@ async def on_button(cb: CallbackQuery, app: App) -> None:
 async def on_error(event: ErrorEvent, app: App) -> bool:
     e = event.exception
     log.error("обработчик: %s", type(e).__name__, exc_info=e)
-    text = ("Не получилось сохранить. Скопируй текст и пришли ещё раз." if isinstance(e, (sqlite3.Error, OSError))
+    m = event.update.message
+    try:
+        saved = m and await app.db.one(
+            "SELECT 1 FROM diary WHERE tg_id=? UNION SELECT 1 FROM goals WHERE tg_id=?", m.message_id, m.message_id)
+    except sqlite3.Error:
+        saved = None
+    text = ("Сохранено. Ответ задержался из-за сбоя связи, повторять не нужно." if saved else
+            "Не получилось сохранить. Скопируй текст и пришли ещё раз." if isinstance(e, (sqlite3.Error, OSError))
             else "Что-то пошло не так. Попробуй ещё раз или нажми /start.")
     try:
         await app.say(text)

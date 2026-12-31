@@ -36,7 +36,11 @@ CITIES = (
     ("Алматы", "Asia/Almaty"), ("Екатеринбург", "Asia/Yekaterinburg"), ("Омск", "Asia/Omsk"),
     ("Новосибирск", "Asia/Novosibirsk"), ("Бангкок", "Asia/Bangkok"), ("Бали", "Asia/Makassar"),
     ("Иркутск", "Asia/Irkutsk"), ("Токио", "Asia/Tokyo"), ("Владивосток", "Asia/Vladivostok"),
-    ("Тель-Авив", "Asia/Jerusalem"), ("Нью-Йорк", "America/New_York"), ("Чикаго", "America/Chicago"),
+    ("Тель-Авив", "Asia/Jerusalem"), ("Тегеран", "Asia/Tehran"), ("Кабул", "Asia/Kabul"),
+    ("Катманду", "Asia/Kathmandu"), ("Янгон", "Asia/Yangon"), ("Пекин", "Asia/Shanghai"), ("Магадан", "Asia/Magadan"),
+    ("Камчатка", "Asia/Kamchatka"), ("Аделаида", "Australia/Adelaide"), ("Окленд", "Pacific/Auckland"),
+    ("Гонолулу", "Pacific/Honolulu"), ("Анкоридж", "America/Anchorage"), ("Сент-Джонс", "America/St_Johns"),
+    ("Азорские острова", "Atlantic/Azores"), ("Прая", "Atlantic/Cape_Verde"), ("Нью-Йорк", "America/New_York"), ("Чикаго", "America/Chicago"),
     ("Денвер", "America/Denver"), ("Лос-Анджелес", "America/Los_Angeles"), ("Торонто", "America/Toronto"),
     ("Сан-Паулу", "America/Sao_Paulo"), ("Дели", "Asia/Kolkata"), ("Сидней", "Australia/Sydney"),
 )
@@ -174,7 +178,6 @@ async def _tz_done(app: App, f: Flow, tz: str) -> None:
     if f.data["setup"]:
         return await _go(app, "ai")
     await app.db.end_flow()
-    await skip_passed(app)
     await settings(app)
 
 
@@ -184,14 +187,16 @@ async def cb_consent(app: App, cb: CallbackQuery, f: Flow, args: list[str]) -> N
     await _go(app, "point")
 
 
-async def ask_point(app: App, pid: int, setup: bool, only: str | None = None) -> None:
+async def ask_point(app: App, pid: int, setup: bool, only: str | None = None, draft: dict | None = None) -> None:
+    """pid=0: новая версия. В базу она попадёт с первым ответом, до этого действует прежняя."""
     row = await app.db.one("SELECT answers FROM point_a WHERE id=?", pid)
-    done = json.loads(row["answers"])
+    done = json.loads(row["answers"]) if row else draft or {}
     key = only or next((k for k in QUESTIONS if k not in done), None)
     if key is None:
         return await _point_done(app, setup)
     rows = [[("Пропустить", ":skip"), ("Закончить", ":stop")]] if not only else []
-    await _ask(app, "point", QUESTIONS[key], *rows, data={"pid": pid, "key": key, "only": bool(only)}, setup=setup)
+    await _ask(app, "point", QUESTIONS[key], *rows, setup=setup,
+               data={"pid": pid, "key": key, "only": bool(only), "draft": {} if row else done})
 
 
 async def _point_done(app: App, setup: bool) -> None:
@@ -202,16 +207,21 @@ async def _point_done(app: App, setup: bool) -> None:
 
 
 async def _answer(app: App, f: Flow, value: str) -> None:
-    row = await app.db.one("SELECT answers FROM point_a WHERE id=?", f.data["pid"])
-    if not row:
+    pid = f.data["pid"]
+    row = await app.db.one("SELECT answers FROM point_a WHERE id=?", pid)
+    if pid and not row:
         await app.db.end_flow()
         return await app.stale()
-    answers = {**json.loads(row["answers"]), f.data["key"]: value}
-    await app.db.run("UPDATE point_a SET answers=? WHERE id=?", json.dumps(answers, ensure_ascii=False), f.data["pid"])
+    answers = {**(json.loads(row["answers"]) if row else f.data["draft"]), f.data["key"]: value}
+    raw = json.dumps(answers, ensure_ascii=False)
+    if row:
+        await app.db.run("UPDATE point_a SET answers=? WHERE id=?", raw, pid)
+    elif value:
+        pid, _ = await app.db.run("INSERT INTO point_a(created_at,answers) VALUES(?,?)", iso(app.now()), raw)
     if f.data["only"]:
         await _point_done(app, False)
     else:
-        await ask_point(app, f.data["pid"], f.data["setup"])
+        await ask_point(app, pid, f.data["setup"], draft=answers)
 
 
 async def on_point(app: App, m: Message, f: Flow) -> None:
@@ -235,21 +245,26 @@ async def cb_first_goal(app: App, cb: CallbackQuery, f: Flow, args: list[str]) -
 
 
 # --- обо мне
-async def about(app: App, cb: CallbackQuery | None = None) -> None:
+async def about(app: App, version: int | None = None) -> None:
     name = await app.db.get("name")
     rows_a = await app.db.all("SELECT * FROM point_a ORDER BY id DESC")
     lines, old = [f"<b>{esc(name) if name else 'Обо мне'}</b>"], []
-    row = rows_a[0] if rows_a else None
+    row = next((r for r in rows_a if r["id"] == version), rows_a[0]) if rows_a else None
+    if row and row is not rows_a[0]:
+        lines[0] = "<b>Прежняя версия</b>"
+        old = [("Удалить прежние версии", "me:drop")]
+    elif row and len(rows_a) > 1:
+        old = [("Прежняя версия", f"me:ver:{rows_a[1]['id']}"), ("Удалить прежние", "me:drop")]
     if row:
         at = await app.local(datetime.fromisoformat(row["created_at"]))
         lines.append(f"Точка А, {nice_day(at.date())} {at.year}")
         ans = json.loads(row["answers"])
         lines += [f"<b>{SHORT[k]}.</b> {esc(cut(ans[k], 600)) if ans.get(k) else 'пока пусто'}" for k in QUESTIONS]
-        if len(rows_a) > 1:
-            lines.append(f"Прежних версий: {len(rows_a) - 1}, они есть в выгрузке.")
-            old = [("Удалить прежние версии", "me:drop")]
     else:
         lines.append("Точка А пока не записана.")
+    if row and row is not rows_a[0]:
+        await app.say("\n\n".join(lines), [("Открыть нынешнюю", "me:open")], old)
+        return
     await app.say("\n\n".join(lines), [("Изменить ответ", "me:edit"), ("Изменить имя", "me:name")],
                   [("Записать точку А заново", "me:new")], old)
 
@@ -259,6 +274,8 @@ async def cb_me(app: App, cb: CallbackQuery, args: list[str]) -> None:
     row = await app.db.one("SELECT id FROM point_a ORDER BY id DESC LIMIT 1")
     if act == "open":
         await about(app)
+    elif act == "ver":
+        await about(app, int(args[1]))
     elif act == "name":
         await _ask(app, "name", "Как к тебе обращаться?", setup=False)
     elif act == "drop" and row:
@@ -268,8 +285,7 @@ async def cb_me(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await app.db.run("DELETE FROM point_a WHERE id<?", row["id"])
         await about(app)
     elif act == "new" or not row:
-        pid, _ = await app.db.run("INSERT INTO point_a(created_at,answers) VALUES(?,?)", iso(app.now()), "{}")
-        await ask_point(app, pid, False)
+        await ask_point(app, 0, False)
     elif act == "edit":
         await app.show(cb, "Какой ответ изменить?", *[[(SHORT[k], f"me:q:{k}")] for k in QUESTIONS],
                        [("Назад", "me:open")])
@@ -293,7 +309,7 @@ async def settings(app: App, cb: CallbackQuery | None = None) -> None:
     from .pictures import left_today
     t = {k: await _time(app, k) for k in DEFAULTS}
     ai = await app.db.get("ai_texts", "0") == "1"
-    month = await app.db.used("image", app.now().date().isoformat()[:7])
+    month = await app.db.used("image", (await app.today())[:7])
     text = (f"<b>Настройки</b>\n\nЧасовой пояс: {esc(city(str(await app.tz())))}\n"
             f"Картинок осталось сегодня: {await left_today(app)}\n"
             f"Картинок за месяц: {month} из {app.cfg.images_per_month}")
@@ -353,8 +369,8 @@ async def save_time(app: App, kind: str, raw: str, cb: CallbackQuery | None = No
         t = parse_time(raw)
         lo, hi = RANGE[kind]
         if not t or not lo <= t.hour <= hi:
-            await app.say(f"Подойдёт время с {lo}:00 до {hi}:59. Напиши, например, {lo + 3}:30.",
-                          [("Попробовать ещё раз", f"set:{kind}:own")])
+            await app.ask("time", f"Подойдёт время с {lo}:00 до {hi}:59. Напиши, например, {lo + 3}:30.",
+                          data={"kind": kind})
             return
         await app.db.set(kind, f"{t:%H:%M}")
         from .daily import due_at
@@ -365,7 +381,7 @@ async def save_time(app: App, kind: str, raw: str, cb: CallbackQuery | None = No
             # Сегодня ещё не приходило, а новое время впереди: сегодня и придёт.
             await app.db.run("DELETE FROM sent WHERE kind=? AND day=?", kind, today.isoformat())
         elif due and (due <= now or sent):
-            await skip_passed(app)
+            await skip_passed(app, (kind,))
             note = "Новое время начнёт действовать завтра." if kind != "weekly" else \
                 "Новое время начнёт действовать со следующего воскресенья."
     if note:

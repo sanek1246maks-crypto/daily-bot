@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS board(cell TEXT PRIMARY KEY, image_id INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS diary(
   id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER UNIQUE, day TEXT NOT NULL,
   created_at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text', text TEXT NOT NULL DEFAULT '',
-  file_id TEXT, path TEXT, duration INTEGER, goal_id INTEGER);
+  file_id TEXT, path TEXT, duration INTEGER, goal_id INTEGER, via TEXT NOT NULL DEFAULT 'free');
 CREATE TABLE IF NOT EXISTS days(
   day TEXT PRIMARY KEY, mood TEXT, step TEXT, step_status TEXT,
   recited INTEGER NOT NULL DEFAULT 0, morning TEXT);
@@ -42,11 +42,12 @@ CREATE TABLE IF NOT EXISTS used_content(
   kind TEXT NOT NULL, text TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY(kind, text));
 CREATE TABLE IF NOT EXISTS drawing(
   id INTEGER PRIMARY KEY CHECK(id = 1), created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS prompts(id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER UNIQUE NOT NULL);
 CREATE INDEX IF NOT EXISTS diary_day ON diary(day);
 """
 TABLES = ("settings", "flow", "point_a", "goals", "images", "board", "diary", "days",
-          "sent", "used_content", "drawing", "seen")  # usage остаётся: там только счётчики трат
+          "sent", "used_content", "drawing", "prompts", "seen")  # usage остаётся: там только счётчики трат
 
 
 def iso(dt: datetime) -> str:
@@ -75,6 +76,9 @@ class DB:
         for p in ("journal_mode=WAL", "synchronous=FULL", "secure_delete=ON", "busy_timeout=5000"):
             await self.c.execute(f"PRAGMA {p}")
         await self.c.executescript(SCHEMA)
+        async with self.c.execute("PRAGMA table_info(diary)") as cur:
+            if "via" not in {r["name"] for r in await cur.fetchall()}:  # база от самой первой сборки
+                await self.c.execute("ALTER TABLE diary ADD COLUMN via TEXT NOT NULL DEFAULT 'free'")
         await self.c.commit()
 
     async def close(self) -> None:
