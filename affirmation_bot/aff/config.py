@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -104,6 +105,8 @@ class Redact(logging.Filter):
         if record.exc_info:
             text += "\n" + logging.Formatter().formatException(record.exc_info)
             record.exc_info = None
+        # Библиотеки вставляют в текст ошибки ответ Telegram, а в нём сообщения владельца.
+        text = re.sub(r"(Content: |input_value=).*", r"\1***", text, flags=re.S)
         for s in self.secrets:
             text = text.replace(s, "***")
         record.msg, record.args = text, ()

@@ -238,7 +238,7 @@ async def cb_first_goal(app: App, cb: CallbackQuery, f: Flow, args: list[str]) -
 async def about(app: App, cb: CallbackQuery | None = None) -> None:
     name = await app.db.get("name")
     rows_a = await app.db.all("SELECT * FROM point_a ORDER BY id DESC")
-    lines = [f"<b>{esc(name) if name else 'Обо мне'}</b>"]
+    lines, old = [f"<b>{esc(name) if name else 'Обо мне'}</b>"], []
     row = rows_a[0] if rows_a else None
     if row:
         at = await app.local(datetime.fromisoformat(row["created_at"]))
@@ -247,10 +247,11 @@ async def about(app: App, cb: CallbackQuery | None = None) -> None:
         lines += [f"<b>{SHORT[k]}.</b> {esc(cut(ans[k], 600)) if ans.get(k) else 'пока пусто'}" for k in QUESTIONS]
         if len(rows_a) > 1:
             lines.append(f"Прежних версий: {len(rows_a) - 1}, они есть в выгрузке.")
+            old = [("Удалить прежние версии", "me:drop")]
     else:
         lines.append("Точка А пока не записана.")
     await app.say("\n\n".join(lines), [("Изменить ответ", "me:edit"), ("Изменить имя", "me:name")],
-                  [("Записать точку А заново", "me:new")])
+                  [("Записать точку А заново", "me:new")], old)
 
 
 async def cb_me(app: App, cb: CallbackQuery, args: list[str]) -> None:
@@ -260,6 +261,12 @@ async def cb_me(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await about(app)
     elif act == "name":
         await _ask(app, "name", "Как к тебе обращаться?", setup=False)
+    elif act == "drop" and row:
+        await app.show(cb, "Удалить прежние версии точки А навсегда? Последняя останется.",
+                       [("Удалить", "me:drop2"), ("Отмена", "me:open")])
+    elif act == "drop2" and row:
+        await app.db.run("DELETE FROM point_a WHERE id<?", row["id"])
+        await about(app)
     elif act == "new" or not row:
         pid, _ = await app.db.run("INSERT INTO point_a(created_at,answers) VALUES(?,?)", iso(app.now()), "{}")
         await ask_point(app, pid, False)
@@ -442,13 +449,15 @@ async def on_wipe(app: App, m: Message, f: Flow) -> None:
         await app.db.end_flow()
         await app.say("Слово другое, поэтому всё осталось на месте.")
         return
-    for t in list(app.tasks):
-        if t.get_name() != "scheduler":
-            t.cancel()
-    await app.db.wipe()
-    for folder in (app.media, app.backups):
-        shutil.rmtree(folder, ignore_errors=True)
-        folder.mkdir(parents=True, exist_ok=True)
+    await app.stop_tasks()  # иначе начатое утро или картинка запишутся уже после удаления
+    try:
+        await app.db.wipe()
+        app.drop_exports()
+        for folder in (app.media, app.backups):
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True, exist_ok=True)
+    finally:
+        app.start_scheduler()
     from aiogram.types import ReplyKeyboardRemove
     await app.bot.send_message(app.owner, "Всё удалено с сервера бота. Переписку в Telegram можно очистить вручную. "
-                               "Чтобы начать заново, нажми /start.", reply_markup=ReplyKeyboardRemove())
+                               "Если на хостинге включены снимки диска, удали их там отдельно.\n\nЧтобы начать заново, нажми /start.", reply_markup=ReplyKeyboardRemove())

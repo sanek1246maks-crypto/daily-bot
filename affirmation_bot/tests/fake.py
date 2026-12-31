@@ -77,7 +77,7 @@ class Fake:
         app = web.Application(client_max_size=60 * 2**20)
         app.router.add_route("*", "/bot{token}/{method}", self.telegram)
         app.router.add_get("/file/bot{token}/{path:.+}", self.file)
-        app.router.add_post("/v1/messages", self.anthropic)
+        app.router.add_post("/v1/messages", lambda r: self.anthropic(r))
         app.router.add_post("/v1/interactions", self.gemini)
         self.runner = web.AppRunner(app, shutdown_timeout=0.1)
         await self.runner.setup()

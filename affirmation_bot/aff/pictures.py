@@ -15,13 +15,15 @@ from .images import ImageAccess, ImageBlocked, ImageError
 
 log = logging.getLogger("aff.pictures")
 MAX_PROMPT = 500
+TRIES = 2  # неудачные попытки тоже могут стоить денег, поэтому их не больше двух лимитов
 
 
 # --- рисование
 async def left_today(app: App) -> int:
-    now = app.now().date().isoformat()
-    return max(0, min(app.cfg.images_per_day - await app.db.used("image", now),
-                      app.cfg.images_per_month - await app.db.used("image", now[:7])))
+    now, day, month = app.now().date().isoformat(), app.cfg.images_per_day, app.cfg.images_per_month
+    return max(0, min(day - await app.db.used("image", now), month - await app.db.used("image", now[:7]),
+                      day * TRIES - await app.db.used("image_try", now),
+                      month * TRIES - await app.db.used("image_try", now[:7])))
 
 
 async def start_draw(app: App, prompt: str, sphere: str | None = None, goal_id: int | None = None) -> None:
@@ -35,7 +37,9 @@ async def start_draw(app: App, prompt: str, sphere: str | None = None, goal_id: 
                       "что должно быть видно.", data={"sphere": sphere, "goal_id": goal_id})
         return
     if not await left_today(app):
-        month = await app.db.used("image", app.now().date().isoformat()[:7]) >= app.cfg.images_per_month
+        m = app.now().date().isoformat()[:7]
+        month = (await app.db.used("image", m) >= app.cfg.images_per_month
+                 or await app.db.used("image_try", m) >= app.cfg.images_per_month * TRIES)
         await app.say("Лимит картинок на {} исчерпан, это защита от лишних трат. {}".format(
             "этот месяц" if month else "сегодня",
             "Лимит меняется в настройках сервера." if month else "Завтра можно рисовать снова."))
@@ -55,8 +59,10 @@ async def start_draw(app: App, prompt: str, sphere: str | None = None, goal_id: 
 
 
 async def _draw(app: App, prompt: str, sphere: str | None, goal_id: int | None) -> None:
-    fail = None
+    fail, sorry = None, ("Картинка не получилась: сервис не отвечает. Описание сохранено.",
+                         [("Попробовать ещё раз", "retry:same"), ("Изменить описание", "retry:edit")])
     try:
+        await app.db.count("image_try", app.now().date().isoformat())
         raw = await app.img.draw(prompt)
         await app.db.count("image", app.now().date().isoformat())  # картинка уже оплачена
         data = await asyncio.to_thread(board.normalize, raw)
@@ -73,8 +79,10 @@ async def _draw(app: App, prompt: str, sphere: str | None, goal_id: int | None) 
         fail = ("Картинки сейчас недоступны: проблема с ключом или балансом сервиса. Описание сохранено, "
                 "остальное работает.", [("Попробовать ещё раз", "retry:same")])
     except (ImageError, board.BadImage):
-        fail = ("Картинка не получилась: сервис не отвечает. Описание сохранено.",
-                [("Попробовать ещё раз", "retry:same"), ("Изменить описание", "retry:edit")])
+        fail = sorry
+    except Exception as e:  # например, кончилось место на диске: рисование не должно остаться занятым
+        log.error("картинка: %s", type(e).__name__, exc_info=e)
+        fail = ("Картинка не сохранилась: ошибка на сервере. Описание сохранено.", sorry[1])
     if fail:
         await app.db.set("last_prompt", json.dumps(
             {"prompt": prompt, "sphere": sphere, "goal_id": goal_id}, ensure_ascii=False))
@@ -82,6 +90,7 @@ async def _draw(app: App, prompt: str, sphere: str | None, goal_id: int | None) 
         await app.say(fail[0], fail[1])
         return
     await app.db.run("DELETE FROM drawing")
+    await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
     await app.photo(data, f"Готово. Осталось картинок на сегодня: {await left_today(app)}",
                     [("На карту", f"img:put:{iid}"), ("Ещё вариант", f"img:again:{iid}")],
                     [("Изменить описание", f"img:edit:{iid}"), ("Удалить", f"img:del:{iid}")])
@@ -132,7 +141,7 @@ async def save_photo(app: App, m: Message, sphere: str | None = None) -> int | N
     try:
         data = await asyncio.to_thread(board.normalize, await app.download(src.file_id))
     except board.BadImage:
-        await app.say("Не получилось открыть это как фото. Пришли картинку JPG или PNG.")
+        await app.say("Не получилось открыть это как фото. Подойдёт картинка JPG или PNG, до 50 мегапикселей.")
         return None
     name = app.save_file(f"my-{secrets.token_hex(8)}.jpg", data)
     iid, _ = await app.db.run(
@@ -241,6 +250,7 @@ async def cb_img(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await app.db.run("DELETE FROM board WHERE image_id=?", iid)
         await app.db.run("UPDATE goals SET image_id=NULL WHERE image_id=?", iid)
         await app.db.run("DELETE FROM images WHERE id=?", iid)
+        await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
         app.remove_file(row["path"])
         await app.show(cb, "Картинка удалена из бота. Из чата Telegram её можно удалить вручную.")
 

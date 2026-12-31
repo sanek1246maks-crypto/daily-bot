@@ -94,7 +94,7 @@ async def ask_phrase(app: App, gid: int, new: bool, skip: list[str] | None = Non
     if options is None and await app.ai_allowed():
         await app.bot.send_chat_action(app.owner, "typing")
         try:
-            options = await app.ai_call(app.ai.goal_phrases(g["text"]))
+            options = await app.ai_call(lambda: app.ai.goal_phrases(g["text"]))
         except AIError:
             options = []
     if options:
@@ -236,7 +236,8 @@ async def cb_goal(app: App, cb: CallbackQuery, args: list[str]) -> None:
     elif act == "kill":
         await app.db.run("DELETE FROM goals WHERE id=?", gid)
         await app.db.run("UPDATE diary SET goal_id=NULL WHERE goal_id=?", gid)
-        await app.show(cb, "Цель удалена.", [("К целям", "goal:list:active")])
+        await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
+        await app.show(cb, "Цель удалена. Из ежедневных копий на сервере она исчезнет через неделю.", [("К целям", "goal:list:active")])
 
 
 # --- проговаривание: по одной цели

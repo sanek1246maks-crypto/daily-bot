@@ -28,7 +28,7 @@ HELP = """<b>Что умеет бот</b>
 Всё остальное сохранится в дневник.
 
 <b>Куда уходят данные</b>
-Цели и точка А: в ИИ-сервис для текстов, если это включено в настройках. Описание картинки: в сервис картинок, когда ты просишь нарисовать. Дневник, имя и фото никуда не отправляются.
+Цели и точка А: в ИИ-сервис для текстов, если это включено в настройках. Описание картинки: в сервис картинок, когда ты просишь нарисовать. Запись дневника отправляется, только если нажать под ней «Нарисовать» или «Сделать целью». Имя, фото и голосовые никуда не отправляются.
 
 /start  меню
 /cancel  прервать вопрос
@@ -59,12 +59,16 @@ BUTTON_FLOWS = {
 }
 
 
+async def cb_draw(app: App, cb: CallbackQuery, args: list[str]) -> None:
+    await pictures.ask_prompt(app)
+
+
 async def cb_recite_start(app: App, cb: CallbackQuery, args: list[str]) -> None:
     await goals.recite(app)
 
 
 BUTTONS = {
-    "goal": goals.cb_goal, "recite": cb_recite_start, "img": pictures.cb_img, "cell": pictures.cb_cell,
+    "goal": goals.cb_goal, "recite": cb_recite_start, "draw": cb_draw, "img": pictures.cb_img, "cell": pictures.cb_cell,
     "fill": pictures.cb_fill, "clear": pictures.cb_clear, "gal": pictures.cb_gallery, "drop": pictures.cb_drop,
     "boardfile": pictures.cb_boardfile, "retry": pictures.cb_retry, "diary": diary.cb_diary,
     "note": diary.cb_note, "mood": diary.cb_mood, "step": diary.cb_step_status, "week": diary.cb_week_list,

@@ -46,6 +46,10 @@ class ImageAI:
     def ready(self) -> bool:
         return bool(self.providers)
 
+    @property
+    def where(self) -> str:
+        return " или ".join({"gemini": "Google", "openai": "OpenAI"}[n] for n, _ in self.providers)
+
     async def draw(self, text: str) -> bytes:
         prompt = PROMPT.format(text=text)
         last: ImageError = ImageAccess("no provider")

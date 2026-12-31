@@ -22,7 +22,7 @@ BACK, INK = "#17213A", "#FFFFFF"
 CELL, CAP, GAP, EDGE, TOP = 512, 60, 20, 48, 132
 SIZE = (EDGE * 2 + CELL * 3 + GAP * 2, TOP + (CELL + CAP) * 3 + GAP * 2 + EDGE)
 
-Image.MAX_IMAGE_PIXELS = 60_000_000  # защита от файлов, которые распаковываются в гигабайты
+MAX_PIXELS = 50_000_000  # больше не открываем: такой файл распаковывается в гигабайты
 
 
 class BadImage(Exception):
@@ -36,11 +36,14 @@ def _font(name: str, size: int) -> ImageFont.FreeTypeFont:
 def normalize(raw: bytes, side: int = 2048) -> bytes:
     """Проверяет картинку, поворачивает по EXIF, уменьшает и убирает метаданные (в том числе место съёмки)."""
     try:
-        with Image.open(io.BytesIO(raw)) as im:
+        with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as im:
+            if im.size[0] * im.size[1] > MAX_PIXELS:
+                raise BadImage("too big")
+            im.draft("RGB", (side, side))  # JPEG сразу читается уменьшенным и не занимает память
             im.load()
             im = ImageOps.exif_transpose(im).convert("RGB")
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError,
-            Image.DecompressionBombError, Image.DecompressionBombWarning) as e:
+            Image.DecompressionBombError) as e:
         raise BadImage(type(e).__name__) from None
     if max(im.size) / max(1, min(im.size)) > 10 or min(im.size) < 32:
         raise BadImage("size")

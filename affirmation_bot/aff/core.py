@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shutil
 from datetime import date, datetime, time, timedelta, timezone
 from html import escape as esc
 from pathlib import Path
@@ -69,6 +70,7 @@ class App:
         self.backups = cfg.data_dir / "backups"
         self.tasks: set[asyncio.Task] = set()
         self.morning_lock = asyncio.Lock()
+        self.start_scheduler = lambda: None
 
     @property
     def owner(self) -> int:
@@ -76,12 +78,22 @@ class App:
 
     async def open(self) -> None:
         self.media.mkdir(parents=True, exist_ok=True)
+        self.cfg.data_dir.chmod(0o700)
+        self.drop_exports()  # архив мог остаться, если бота остановили во время выгрузки
         await self.db.open()
 
-    async def close(self) -> None:
-        for t in list(self.tasks):
+    def drop_exports(self) -> None:
+        for p in self.cfg.data_dir.glob("export-*"):
+            shutil.rmtree(p, ignore_errors=True)
+
+    async def stop_tasks(self) -> None:
+        tasks = list(self.tasks)
+        for t in tasks:
             t.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def close(self) -> None:
+        await self.stop_tasks()
         await self.ai.close()
         await self.db.close()
 
@@ -203,9 +215,15 @@ class App:
         return await self.db.used("text", self.now().date().isoformat()) < self.cfg.texts_per_day
 
     async def ai_call(self, call):
-        """Запрос к текстовой модели с учётом дневного лимита."""
-        await self.db.count("text", self.now().date().isoformat())
-        return await call
+        """Запрос к текстовой модели: одна повторная попытка, и каждая считается в дневной лимит."""
+        for last in (False, True):
+            await self.db.count("text", self.now().date().isoformat())
+            try:
+                return await call()
+            except AIError as e:
+                if last or not e.temporary or not await self.ai_allowed():
+                    raise
+                await asyncio.sleep(1)
 
     async def morning_set(self, day: str) -> dict:
         async with self.morning_lock:
@@ -219,7 +237,7 @@ class App:
                 recent = [r["text"] for r in await self.db.all(
                     "SELECT text FROM used_content WHERE kind='ai' ORDER BY day DESC, rowid DESC LIMIT 15")]
                 try:
-                    phrases = await self.ai_call(self.ai.affirmations(
+                    phrases = await self.ai_call(lambda: self.ai.affirmations(
                         [g["text"] for g in goals],
                         [a for a in json.loads(pa["answers"]).values() if a] if pa else [], recent))
                     for p in phrases:

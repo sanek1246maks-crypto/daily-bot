@@ -67,3 +67,12 @@ def test_config():
     assert c.bot_token == "1:a" and c.disk_warning
     c = load({"BOT_TOKEN": "1:a", "RAILWAY_ENVIRONMENT": "p", "RAILWAY_VOLUME_MOUNT_PATH": "/data"})
     assert str(c.data_dir) == "/data" and not c.disk_warning
+
+
+def test_log_hides_secrets_and_messages():
+    import logging
+
+    from aff.config import Redact
+    r = logging.LogRecord("x", 40, "", 0, "url /bot%s/getMe Content: {'text': 'личное'}", ("1:abc",), None)
+    Redact(["1:abc"]).filter(r)
+    assert "1:abc" not in r.getMessage() and "личное" not in r.getMessage()

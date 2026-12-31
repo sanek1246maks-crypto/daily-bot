@@ -33,14 +33,16 @@ class Phrases(BaseModel):
 
 
 class AIError(Exception):
-    pass
+    def __init__(self, reason: str, temporary: bool = False):
+        super().__init__(reason)
+        self.temporary = temporary  # есть смысл повторить
 
 
 class TextAI:
     def __init__(self, cfg: Config):
         self.model = cfg.text_model
         self.client = anthropic.AsyncAnthropic(
-            api_key=cfg.anthropic_key, base_url=cfg.anthropic_api, timeout=40, max_retries=1,
+            api_key=cfg.anthropic_key, base_url=cfg.anthropic_api, timeout=40, max_retries=0,
         ) if cfg.anthropic_key else None
 
     @property
@@ -63,9 +65,10 @@ class TextAI:
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             )
         except (anthropic.AnthropicError, ValidationError, ValueError) as e:
-            status = getattr(e, "status_code", "")
+            status = getattr(e, "status_code", None)
             log.warning("текстовая модель недоступна: %s %s", type(e).__name__, status)
-            raise AIError(type(e).__name__) from None
+            raise AIError(type(e).__name__, isinstance(e, anthropic.APIConnectionError) or
+                          status == 429 or (status or 0) >= 500) from None
         if r.stop_reason != "end_turn" or r.parsed_output is None:
             log.warning("текстовая модель не дала ответа: %s", r.stop_reason)
             raise AIError(str(r.stop_reason))

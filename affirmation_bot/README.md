@@ -7,7 +7,7 @@
 1. В [@BotFather](https://t.me/BotFather) отправь `/newbot`, имя «Аффирмация», адрес любой свободный с окончанием `bot`. Скопируй токен.
 2. На [railway.com](https://railway.com): **New Project** → **GitHub Repository** → этот репозиторий.
 3. В настройках сервиса (**Settings**): **Root Directory** = `/affirmation_bot`, ветка = та, где лежит эта папка.
-4. Правый клик по сервису → **Attach Volume**, путь `/data`. Без этого записи пропадут при обновлении.
+4. Там же, раздел **Volumes** → **Add Volume**, путь (Mount Path) `/data`. Без этого записи пропадут при обновлении.
 5. Вкладка **Variables**: `BOT_TOKEN`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`. Затем **Deploy**.
 6. Напиши боту `/start`. Он покажет твой номер. Добавь его в Variables как `OWNER_ID` и снова нажми **Deploy**.
 7. Ещё раз `/start`, и начнётся знакомство.

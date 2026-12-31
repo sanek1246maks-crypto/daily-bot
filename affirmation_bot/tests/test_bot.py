@@ -460,8 +460,9 @@ async def test_no_double_charge(w):
     u = w.u
     await w.setup()
     await u.text("море")
+    await u.press("Нарисовать")
     w.f.img_gate.clear()
-    m, data = u.find("Нарисовать")
+    m, data = u.find("Отправить запись")
     await u.raw(m, data)
     assert "уже рисуется" in texts(await u.raw(m, data))
     await u.text("мысль, пока рисуется")  # бот не зависает
@@ -705,3 +706,96 @@ async def test_every_screen_and_old_buttons(w):
     assert "Что умеет" in texts(await u.text("/help"))
     assert "Что умеет" in texts(await u.text("/unknown"))
     assert "отменено" in texts(await u.text("/cancel"))
+
+
+# --- по итогам проверки безопасности
+async def test_wipe_during_morning_request_and_leftover_export(w):
+    u = w.u
+    await w.setup()
+    await add_goal(w, "СТАРАЯЦЕЛЬ")
+    (w.data / "export-old").mkdir()
+    (w.data / "export-old" / "a.zip").write_bytes(b"x")
+    gate = asyncio.Event()
+    real = w.f.anthropic
+
+    async def slow(r):
+        await gate.wait()
+        return await real(r)
+    w.f.anthropic = slow
+    w.f.now = at(2026, 12, 29, 7, 0)  # утро начинает готовиться и ждёт модель
+    await w.beat()
+    await u.text("Настройки")
+    await u.press("Удалить всё")
+    await u.press("Удалить всё")
+    n = len(w.f.calls)
+    await u.text("УДАЛИТЬ")
+    gate.set()
+    await w.beat(20)
+    assert [m["text"][:12] for m in w.u.since(n)] == ["Всё удалено "]
+    assert not w.sql("SELECT * FROM days") and not w.sql("SELECT * FROM used_content")
+    assert not list(w.data.glob("export-*"))
+
+
+async def test_failed_attempts_are_limited(w):
+    await w.stop()
+    w.env.update(IMAGES_PER_DAY="2")
+    await w.start()
+    await w.setup()
+    w.f.img_answer = lambda _: (500, {})
+    for _ in range(8):
+        await w.u.text("Нарисуй лес")
+        await w.wait(lambda: not w.sql("SELECT 1 FROM drawing"))
+    assert len(w.f.img_requests) == 4
+
+
+async def test_diary_goes_to_image_service_only_after_consent(w):
+    await w.setup(ai=False)
+    await w.u.text("личное и важное")
+    assert "Google" in texts(await w.u.press("Нарисовать"))
+    assert not w.f.img_requests
+    await w.u.press("Описать отдельно")
+    await w.u.text("тихое озеро")
+    await w.u.until("Готово. Осталось")
+    assert "личное" not in json.dumps([r["body"] for r in w.f.img_requests], ensure_ascii=False)
+
+
+async def test_disk_error_does_not_block_drawing(w):
+    await w.setup()
+    (w.data / "media").rmdir()
+    (w.data / "media").write_text("")
+    await w.u.text("Нарисуй лес")
+    await w.u.until("ошибка на сервере")
+    (w.data / "media").unlink()
+    (w.data / "media").mkdir()
+    await w.u.press("Попробовать ещё раз")
+    await w.u.until("Готово. Осталось")
+    assert not w.sql("SELECT * FROM settings WHERE key='last_prompt'")
+
+
+async def test_huge_photo_is_refused_without_decoding(w):
+    await w.setup()
+    b = BytesIO()
+    Image.new("L", (9000, 9000)).save(b, "PNG")
+    assert "мегапикселей" in texts(await w.u.photo(b.getvalue()))
+    b = BytesIO()
+    Image.new("RGB", (7000, 7000), (9, 9, 9)).save(b, "JPEG")
+    assert "сохранено" in texts(await w.u.photo(b.getvalue()))
+
+
+async def test_ai_retry_is_counted(w):
+    await w.setup()
+    w.f.ai_answer = lambda b: (529, {"type": "error", "error": {"type": "overloaded_error", "message": "x"}})
+    await w.u.text("Цель: дом")
+    assert len(w.f.ai_requests) == 2 == w.sql("SELECT n FROM usage WHERE kind='text'")[0][0]
+
+
+async def test_old_point_a_can_be_deleted(w):
+    u = w.u
+    await w.setup()
+    await u.text("Обо мне")
+    await u.press("Записать точку А заново")
+    await u.text("новое начало")
+    await u.press("Закончить")
+    await u.press("Удалить прежние версии")
+    await u.press("Удалить")
+    assert [json.loads(r[0]) for r in w.sql("SELECT answers FROM point_a")] == [{"life": "новое начало"}]

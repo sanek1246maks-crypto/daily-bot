@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY AUTOINCREMENT, update_id 
 CREATE INDEX IF NOT EXISTS diary_day ON diary(day);
 """
 TABLES = ("settings", "flow", "point_a", "goals", "images", "board", "diary", "days",
-          "sent", "usage", "used_content", "drawing", "seen")
+          "sent", "used_content", "drawing", "seen")  # usage остаётся: там только счётчики трат
 
 
 def iso(dt: datetime) -> str:

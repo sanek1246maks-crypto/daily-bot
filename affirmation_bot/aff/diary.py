@@ -243,7 +243,17 @@ async def cb_note(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await app.unbutton(cb)
         await create(app, e["text"], e["tg_id"], diary_id=rid)
     elif act == "draw":
+        if app.img.ready:
+            await app.say(f"Для картинки текст этой записи уйдёт в сервис {app.img.where}. Отправить его как есть "
+                          "или описать картинку отдельно?",
+                          [("Отправить запись", f"note:draw2:{rid}"), ("Описать отдельно", "draw")],
+                          [("Отмена", "drop")])
+        else:
+            from .pictures import start_draw
+            await start_draw(app, e["text"])
+    elif act == "draw2":
         from .pictures import start_draw
+        await app.unbutton(cb)
         await start_draw(app, e["text"])
     elif act == "edit":
         await app.ask("note_edit", "Напиши запись заново.", data={"id": rid})
@@ -251,6 +261,7 @@ async def cb_note(app: App, cb: CallbackQuery, args: list[str]) -> None:
         await app.say("Удалить запись навсегда?", [("Удалить", f"note:kill:{rid}"), ("Отмена", "drop")])
     elif act == "kill":
         await app.db.run("DELETE FROM diary WHERE id=?", rid)
+        await app.db.run("DELETE FROM settings WHERE key='last_prompt'")
         app.remove_file(e["path"])
         await app.show(cb, "Удалено из бота. Своё сообщение в чате Telegram можно удалить вручную. "
                        "Из ежедневных копий на сервере запись исчезнет через неделю.")
