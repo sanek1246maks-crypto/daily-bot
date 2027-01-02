@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Тренер</title>
+<meta name="claude:search" content="Приложение-тренер речи, дыхания, осанки, общения и импровизации. План на день, плеер сессий с таймером и голосовыми подсказками, программа на 8 недель, игры на импровизацию (минута о слове, история из слов), скороговорки, ударения, суфлёр, запись и анализ голоса, фото и схемы правильной техники, видео. Раньше называлось «Школа диктора». Похоже на мобильное приложение для тренировок.">
+<meta name="description" content="Тренировка речи, дыхания, осанки, общения и импровизации.">
+<meta name="theme-color" content="#2a0d13">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Тренер">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<main id="view" tabindex="-1"><p class="boot">Открываю «Тренер»…</p></main>
+
+<nav id="tabs" aria-label="Разделы"></nav>
+
+<div id="player" class="full" role="dialog" aria-modal="true" aria-label="Сессия" hidden></div>
+<div id="tp" class="full" role="dialog" aria-modal="true" aria-label="Суфлёр" hidden></div>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="js/data-core.js"></script>
+<script src="js/data-body.js"></script>
+<script src="js/data-improv.js"></script>
+<script src="js/data-talk.js"></script>
+<script src="js/data-videos.js"></script>
+<script src="js/art.js"></script>
+<script src="js/store.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/player.js"></script>
+<script src="js/games.js"></script>
+<script src="js/speech.js"></script>
+<script src="js/screens.js"></script>
+<script src="js/boot.js"></script>
+</body>
+</html>
